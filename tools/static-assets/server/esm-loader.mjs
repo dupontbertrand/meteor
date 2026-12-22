@@ -26,7 +26,7 @@ import fs from 'node:fs';
 // search path.
 // ============================================================
 
-function createResolver(serverDir, programJson) {
+function createResolver(serverDir, programJson, getPackagePath) {
   const require = createRequire(path.join(serverDir, '_virtual.js'));
 
   const packageNodeModulesMap = {};
@@ -43,8 +43,6 @@ function createResolver(serverDir, programJson) {
     packageNodeModulesMap[item.path] = dirs;
   }
 
-  let currentPackagePath = null;
-
   function resolveInDirs(name, dirs) {
     for (const dir of dirs) {
       try {
@@ -55,6 +53,7 @@ function createResolver(serverDir, programJson) {
   }
 
   function getDirs() {
+    const currentPackagePath = getPackagePath();
     return currentPackagePath
       ? (packageNodeModulesMap[currentPackagePath] || [path.join(serverDir, 'node_modules')])
       : [path.join(serverDir, 'node_modules')];
@@ -98,7 +97,7 @@ function createResolver(serverDir, programJson) {
     return require.resolve(name);
   };
 
-  return { meteorNpmRequire, setCurrentPackage(p) { currentPackagePath = p; } };
+  return meteorNpmRequire;
 }
 
 // ============================================================
@@ -115,22 +114,32 @@ export async function boot(serverDir) {
   const starJson = JSON.parse(fs.readFileSync(path.join(buildDir, 'star.json'), 'utf8'));
   const programsDir = path.dirname(serverDir);
 
-  const { meteorNpmRequire, setCurrentPackage } = createResolver(serverDir, programJson);
+  // Map core-runtime queue names to program.json load paths. Packages queue
+  // under their own name ('ddp-server'); the app queues under the string "null".
+  const queuePathByName = Object.create(null);
+  for (const item of programJson.load) {
+    const m = /^packages\/(.+)\.js$/.exec(item.path);
+    if (m) { queuePathByName[m[1]] = item.path; queuePathByName[m[1].replace(/_/g, ":")] = item.path; }
+    else if (item.path === 'app/app.js') queuePathByName['null'] = item.path;
+  }
+  const appPath = queuePathByName['null'] || null;
 
-  // Build per-package asset maps from program.json
-  // In the legacy boot, Assets is injected per-package via closure.
-  // Here, we use a global Assets object that switches context per-package,
-  // same pattern as the resolver's setCurrentPackage.
+  // The app is the default outside package initialization and its async work.
+  const packageContext = new AsyncLocalStorage();
+  const getPackagePath = () => packageContext.getStore() ?? appPath;
+  const meteorNpmRequire = createResolver(serverDir, programJson, getPackagePath);
+
+  function bindPackage(fn, packagePath) {
+    return function (...args) {
+      return packageContext.run(packagePath, () => fn.apply(this, args));
+    };
+  }
+
   const packageAssetsMap = {};
   for (const item of programJson.load) {
     if (item.assets) {
       packageAssetsMap[item.path] = item.assets;
     }
-  }
-  let currentAssets = null;
-
-  function setCurrentAssets(packagePath) {
-    currentAssets = packageAssetsMap[packagePath] || null;
   }
 
   // Path normalization matching boot.js behavior (via mini-files.ts)
@@ -141,9 +150,18 @@ export async function boot(serverDir) {
     return assetPath ? assetPath.normalize('NFC') : assetPath;
   }
 
+  // Hooks run after the initialization queue has drained. Capture the
+  // registering package so each hook keeps its scope across awaits.
+  class StartupHooks extends Array {
+    push(...hooks) {
+      const packagePath = getPackagePath();
+      return super.push(...hooks.map(hook => bindPackage(hook, packagePath)));
+    }
+  }
+
   // Globals expected by Meteor packages
   globalThis.__meteor_bootstrap__ = {
-    startupHooks: [],
+    startupHooks: new StartupHooks(),
     serverDir,
     configJson,
     isFibersDisabled: true,
@@ -166,6 +184,7 @@ export async function boot(serverDir) {
     },
     absoluteFilePath(assetPath) {
       assetPath = normalizeAssetPath(assetPath);
+      const currentAssets = packageAssetsMap[getPackagePath()];
       if (!currentAssets || !currentAssets[assetPath]) {
         throw new Error('Unknown asset: ' + assetPath);
       }
@@ -176,6 +195,7 @@ export async function boot(serverDir) {
 
   function getAsset(assetPath, encoding, callback) {
     assetPath = normalizeAssetPath(assetPath);
+    const currentAssets = packageAssetsMap[getPackagePath()];
     if (!currentAssets || !currentAssets[assetPath]) {
       const err = new Error('Unknown asset: ' + assetPath);
       if (callback) { callback(err); return; }
@@ -226,23 +246,8 @@ export async function boot(serverDir) {
     }
   }
 
-  // Map core-runtime queue names to program.json load paths. Packages queue
-  // under their own name ('ddp-server'); the app queues under the string "null".
-  const queuePathByName = Object.create(null);
-  for (const item of programJson.load) {
-    const m = /^packages\/(.+)\.js$/.exec(item.path);
-    if (m) { queuePathByName[m[1]] = item.path; queuePathByName[m[1].replace(/_/g, ":")] = item.path; }
-    else if (item.path === 'app/app.js') queuePathByName['null'] = item.path;
-  }
-  const appPath = queuePathByName['null'] || null;
-
-  // core-runtime defers package initialization into a queue drained AFTER the
-  // import loop below, so binding npm/asset resolution around import() is not
-  // enough: by the time a package's eager modules run, the loop has moved on
-  // and Npm.require() would resolve against the last package imported.
-  // Wrap queue() so the binding happens when a package's initialization starts.
-  // processNext() is strictly sequential (guarded by isProcessing), so the
-  // binding stays correct for the whole package, async eager modules included.
+  // core-runtime can drain a package's queue entry from another package's
+  // async context. It calls config.require after runImage returns.
   let queueWrapped = false;
   function wrapCoreRuntimeQueue() {
     const coreRuntime = globalThis.Package && globalThis.Package['core-runtime'];
@@ -250,22 +255,21 @@ export async function boot(serverDir) {
     const originalQueue = coreRuntime.queue;
     coreRuntime.queue = function (name, runImage) {
       const itemPath = name == null ? null : (queuePathByName[name] || queuePathByName[String(name).replace(/:/g, "_")] || null);
-      return originalQueue.call(this, name, function () {
-        if (itemPath) {
-          setCurrentPackage(itemPath);
-          setCurrentAssets(itemPath);
+      return originalQueue.call(this, name, bindPackage(function (...args) {
+        const config = runImage.apply(this, args);
+        if (typeof config.require === 'function') {
+          config.require = bindPackage(config.require, itemPath);
         }
-        return runImage.apply(this, arguments);
-      });
+        return config;
+      }, itemPath));
     };
     return true;
   }
 
   // Import all packages in the dependency order computed by isobuild
   for (const item of programJson.load) {
-    setCurrentPackage(item.path);
-    setCurrentAssets(item.path);
-    await import(pathToFileURL(path.join(serverDir, item.path)).href);
+    const url = pathToFileURL(path.join(serverDir, item.path));
+    await packageContext.run(item.path, () => import(url.href));
     // core-runtime loads first; wrap its queue before any package registers.
     if (!queueWrapped) queueWrapped = wrapCoreRuntimeQueue();
   }
@@ -273,13 +277,6 @@ export async function boot(serverDir) {
   // Wait for core-runtime async queue (deferred package initialization)
   const ready = globalThis.Package['core-runtime'].waitUntilAllLoaded();
   if (ready) await ready;
-
-  // Startup hooks and main() belong to the app, not to whichever package
-  // happened to initialize last.
-  if (appPath) {
-    setCurrentPackage(appPath);
-    setCurrentAssets(appPath);
-  }
 
   // Run startup hooks
   while (globalThis.__meteor_bootstrap__.startupHooks.length) {
