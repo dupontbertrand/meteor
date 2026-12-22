@@ -147,7 +147,7 @@ selftest.define("build --format=esm README mentions index.mjs", async function (
   selftest.expectTrue(readmeContent.includes('ESM'));
 });
 
-selftest.define("build --format=esm preserves Npm and Assets scope in a namespaced package at startup", async function () {
+selftest.define("build --format=esm preserves Npm and Assets scope in a namespaced package across callbacks", async function () {
   const s = new Sandbox();
   await s.init();
 
@@ -171,6 +171,8 @@ selftest.define("build --format=esm preserves Npm and Assets scope in a namespac
   await run.match("NPM_DEP_OK --x");
   await run.match("PACKAGE_STARTUP_ASSET PACKAGE");
   await run.match("PACKAGE_STARTUP_NPM --x");
+  await run.match("PACKAGE_CALLBACK_ASSET PACKAGE");
+  await run.match("PACKAGE_CALLBACK_NPM --y");
   await run.match("APP_STARTUP_ASSET APP");
   await run.stop();
 });

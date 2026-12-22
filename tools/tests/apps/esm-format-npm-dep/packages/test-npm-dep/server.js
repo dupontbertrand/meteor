@@ -10,3 +10,13 @@ Meteor.startup(async function () {
   const pad = Npm.require('left-pad');
   console.log('PACKAGE_STARTUP_NPM ' + pad('x', 3, '-'));
 });
+
+// The app calls this export from its own async context, like a request
+// handler calling into a package to render a template.
+readPackageScope = async function () {
+  const text = await new Promise((resolve, reject) => {
+    Assets.getTextAsync('scope.txt', (err, data) => err ? reject(err) : resolve(data));
+  });
+  console.log('PACKAGE_CALLBACK_ASSET ' + text.trim());
+  return Npm.require('left-pad')('y', 3, '-');
+};
