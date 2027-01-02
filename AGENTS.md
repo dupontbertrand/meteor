@@ -59,6 +59,7 @@ Load these for detailed context on specific topics:
 |-------|-------------|
 | [codebase](.github/skills/codebase/SKILL.md) | Build system, CLI, isobuild, tools/ directory |
 | [conventions](.github/skills/conventions/SKILL.md) | Writing packages, CLI commands, code patterns |
+| [contributing](.github/skills/contributing/SKILL.md) | Triaging issues (including legacy pre-3.0), labelling, reviewing PRs, reproducing/fixing bugs, and opening PRs |
 | [testing](.github/skills/testing/SKILL.md) | Test value, planning and refinement, change scope, test layers, and focused verification |
 | [self-testing](.github/skills/self-testing/SKILL.md) | CLI contracts, sandboxed tool state, process assertions, and focused self-test execution |
 | [package-testing](.github/skills/package-testing/SKILL.md) | Package runtime contracts, Tinytest, client/server placement, and asynchronous test execution |
